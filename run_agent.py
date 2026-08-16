@@ -5071,8 +5071,16 @@ class AIAgent:
             # mount plain transports to prevent httpx from reading env proxy
             # vars and creating an HTTPProxy mount that would bypass our
             # NO_PROXY resolution.
+            #
+            # chatgpt.com (official Codex OAuth backend) is an exception: its
+            # SSE streaming responses hang for the full request timeout (~30s)
+            # when an explicit mounts={} is supplied, even though the mounted
+            # transport is a plain HTTPTransport identical to httpx's default.
+            # Skipping mounts for chatgpt.com lets httpx use its default
+            # transport, which streams correctly. limits/timeout/keepalive_expiry
+            # are unaffected (they're set on the Client, not the mounts).
             _mounts = {}
-            if _proxy is None:
+            if _proxy is None and not base_url_host_matches(base_url, "chatgpt.com"):
                 _mounts = {
                     "http://": _httpx.HTTPTransport(verify=verify),
                     "https://": _httpx.HTTPTransport(verify=verify),

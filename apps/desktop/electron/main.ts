@@ -264,7 +264,12 @@ import {
 } from './update-count'
 import { waitForUpdateClearance } from './update-gate'
 import { readLiveUpdateMarker, updateHandoffConflict, writeUpdateMarker } from './update-marker'
-import { isOfficialSshRemote, OFFICIAL_REPO_HTTPS_URL } from './update-remote'
+import {
+  buildFetchArgs,
+  buildUpdateCheckPlan,
+  isOfficialSshRemote,
+  OFFICIAL_REPO_HTTPS_URL
+} from './update-remote'
 import {
   collectRelaunchArgs,
   observeUpdaterHandoff,
@@ -2622,7 +2627,21 @@ async function checkUpdates() {
   branch = await resolveHealedBranch(updateRoot, branch)
   const originUrl = await getOriginUrl(updateRoot)
 
-  if (isOfficialSshRemote(originUrl)) {
+  // A fork tracking main follows the official repo over anonymous HTTPS into
+  // FETCH_HEAD (never the fork's own origin, whose SSH URL the user often can't
+  // fetch). Every other case keeps origin/<branch>. This mirrors the CLI's
+  // `_resolve_fork_main_source`, so the passive check and `hermes update`
+  // resolve the same source/ref. The fork/main path still runs the full
+  // shallow-aware behind count + commit-log enumeration below, so the UI keeps
+  // its rich "N behind" and changelog (unlike the official-SSH passive path).
+  // `plan` is the single source of truth for the fetch target and every
+  // compare/enumeration ref — do not re-derive any of them inline.
+  const plan = buildUpdateCheckPlan({ originUrl, branch })
+
+  // Official SSH passive check keeps the anonymous HTTPS ls-remote path (no auth
+  // prompt, presence-only behind). Only applies to the official origin — a fork
+  // is handled by the FETCH_HEAD path below.
+  if (!plan.fetchOfficial && isOfficialSshRemote(originUrl)) {
     const git = args => runGit(args, { cwd: updateRoot }).then(r => r.stdout.trim())
 
     const [currentSha, target, dirtyStr, currentBranch] = await Promise.all([
@@ -2675,13 +2694,28 @@ async function checkUpdates() {
     }
   }
 
-  // Self-heal abandoned git lock files before fetching. A stale
-  // .git/shallow.lock from a crashed/interrupted fetch otherwise fails every
-  // later fetch ("Unable to create '.git/shallow.lock': File exists") and this
-  // check reports 'fetch-failed' forever — git never removes these itself.
   await clearStaleGitLocks(updateRoot)
 
-  const fetched = await runGit(['fetch', '--quiet', 'origin', branch], { cwd: updateRoot })
+  // Plan-driven fetch: a fork tracking main fetches the OFFICIAL repo over
+  // anonymous HTTPS into FETCH_HEAD (never the fork's lagging origin), so the
+  // check compares HEAD against the authoritative tip. Cross-remote shallow
+  // fetches need --deepen 500 to establish a merge-base (see buildFetchArgs);
+  // --deepen is relative to the current boundary so it is gated on merge-base
+  // being absent (checked pre-fetch against the prior FETCH_HEAD): once an
+  // earlier deepen made the boundary deep enough, later checks do a plain
+  // fetch and don't stack another layer each time.
+  const [isShallowPreStr, mergeBasePreStr] = await Promise.all([
+    runGit(['rev-parse', '--is-shallow-repository'], { cwd: updateRoot }).then(r => r.stdout.trim()),
+    // merge-base exits non-zero (empty stdout) when HEAD and the prior
+    // compareRef share no ancestor — the not-yet-deepened shallow case.
+    runGit(['merge-base', 'HEAD', plan.compareRef], { cwd: updateRoot }).then(r => r.stdout.trim())
+  ])
+  const isShallowPre = isShallowPreStr === 'true'
+  const hasMergeBasePre = Boolean(mergeBasePreStr)
+  const fetched = await runGit(
+    buildFetchArgs({ plan, isShallow: isShallowPre, hasMergeBase: hasMergeBasePre }),
+    { cwd: updateRoot }
+  )
 
   if (fetched.code !== 0) {
     return {
@@ -2698,7 +2732,7 @@ async function checkUpdates() {
 
   const [currentSha, targetSha, dirtyStr, currentBranch, shallowStr] = await Promise.all([
     git(['rev-parse', 'HEAD']),
-    git(['rev-parse', `origin/${branch}`]),
+    git(['rev-parse', plan.compareRef]),
     git(['status', '--porcelain']),
     git(['rev-parse', '--abbrev-ref', 'HEAD']),
     git(['rev-parse', '--is-shallow-repository'])
@@ -2707,15 +2741,18 @@ async function checkUpdates() {
   const isShallow = shallowStr === 'true'
 
   // A shallow graph cannot provide a trustworthy exact count, even when it has
-  // a visible merge-base. Skip the ancestry walk and use the SHA fallback.
-  const countStr = shouldCountCommits({ isShallow }) ? await git(['rev-list', `HEAD..origin/${branch}`, '--count']) : ''
+  // a visible merge-base. Skip the ancestry walk; the SHA fallback and the
+  // compare-API recovery below keep the indicator honest.
+  const countStr = shouldCountCommits({ isShallow })
+    ? await git(['rev-list', plan.behindRange, '--count'])
+    : ''
 
   // A positive directional ancestry result remains trustworthy in a shallow
   // graph and prevents a local commit on top of origin from looking outdated.
   const targetIsAncestorOfHead =
     isShallow &&
     currentSha !== targetSha &&
-    (await runGit(['merge-base', '--is-ancestor', `origin/${branch}`, 'HEAD'], { cwd: updateRoot })).code === 0
+    (await runGit(['merge-base', '--is-ancestor', plan.compareRef, 'HEAD'], { cwd: updateRoot })).code === 0
 
   let behind = resolveBehindCount({
     countStr,
@@ -2726,18 +2763,26 @@ async function checkUpdates() {
   })
 
   // Recover the exact count a shallow clone can't compute: the GitHub compare
-  // API knows the full graph regardless of local clone depth. Best-effort —
-  // offline, rate-limited, or non-GitHub origins keep the honest null
-  // ("update available", no fabricated number).
+  // API knows the full (server-side) graph regardless of local clone depth.
+  // Best-effort — offline, rate-limited, or non-GitHub origins keep the honest
+  // null ("update available", no fabricated number). On the fork/main plan the
+  // authoritative target is FETCH_HEAD (plan.compareRef), so compare against
+  // that, not origin/<branch> — comparing against a lagging fork tip is the
+  // exact false-negative this whole rework exists to fix.
   if (behind === null) {
-    behind = await fetchCompareBehindCount({ currentSha, originUrl, targetSha })
+    const compareOrigin = plan.fetchOfficial ? OFFICIAL_REPO_HTTPS_URL : originUrl
+    behind = await fetchCompareBehindCount({ currentSha, originUrl: compareOrigin, targetSha })
   }
 
   // behind === null means "update available, exact count unknown" (shallow
-  // clone): still list what origin offers — resolveCommitLogSelection keeps
-  // the shallow log to the fetched tip so the range walk can't enumerate the
-  // contaminated ancestry — so "See what's new" stays useful and honest.
-  const commits = behind !== 0 ? await readCommitLog(updateRoot, branch, isShallow) : []
+  // behind === null means "update available", exact count unknown" (shallow
+  // clone): still list what the fetched source offers. resolveCommitLogSelection
+  // keeps the shallow log to the fetched tip so the range walk can't enumerate
+  // contaminated ancestry, so "See what's new" stays useful and honest. The
+  // fork/main plan fetches into FETCH_HEAD, so the log target is the fetched
+  const commits = behind !== 0
+    ? await readCommitLog(updateRoot, { logRange: plan.commitLogRange, branch, isShallow })
+    : []
 
   return {
     supported: true,
@@ -2808,10 +2853,13 @@ async function fetchCompareBehindCount({ currentSha, originUrl, targetSha }) {
   }
 }
 
-async function readCommitLog(cwd, branch, isShallow) {
+async function readCommitLog(cwd, { logRange, branch, isShallow }) {
   const SEP = '\x1f'
   const REC = '\x1e'
-  const { limit, revision } = resolveCommitLogSelection({ branch, isShallow })
+  // Shallow graphs can't walk a range (contaminated ancestry), so trust only
+  // the fetched tip itself; full clones walk the plan-derived range (fork/main:
+  // HEAD..FETCH_HEAD, i.e. the official tip, not a lagging fork tip).
+  const { limit, revision } = resolveCommitLogSelection({ branch, isShallow, logRange })
 
   const { stdout } = await runGit(
     ['log', revision, `--pretty=format:%H${SEP}%s${SEP}%an${SEP}%at${REC}`, '-n', String(limit)],

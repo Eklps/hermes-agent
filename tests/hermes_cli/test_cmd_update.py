@@ -224,18 +224,23 @@ class TestCmdUpdateBranchFallback:
 
     @patch("shutil.which", return_value=None)
     @patch("subprocess.run")
-    def test_update_on_fork_checks_upstream_when_origin_up_to_date(
+    def test_update_on_fork_main_compares_official_directly_not_origin(
         self, mock_run, _mock_which, mock_args, capsys
     ):
-        """Regression for issue #26172: forks whose local HEAD already matches
-        origin/main must still consult upstream/main before printing
-        "Already up to date!" — otherwise a fork that's caught up to its own
-        origin but behind NousResearch/hermes-agent silently misses updates.
+        """Regression for issue #26172, re-expressed under the fork/main policy.
+
+        A fork on main used to be able to sit level with its OWN origin/main and
+        silently miss commits on NousResearch/hermes-agent. The fix now compares
+        the fork directly against official main over HTTPS (FETCH_HEAD) — so
+        being level with origin is irrelevant, and the legacy origin-push
+        upstream sync is no longer invoked. Here HEAD is behind official main
+        (FETCH_HEAD count=2), so the update proceeds instead of falsely
+        reporting "up to date".
         """
         from hermes_cli import main as hm
 
         mock_run.side_effect = _make_run_side_effect(
-            branch="main", verify_ok=True, commit_count="0"
+            branch="main", verify_ok=True, commit_count="2"
         )
 
         with patch.object(
@@ -245,12 +250,12 @@ class TestCmdUpdateBranchFallback:
         ), patch.object(hm, "_sync_with_upstream_if_needed") as sync_mock:
             cmd_update(mock_args)
 
-        expected_git_cmd = (
-            ["git", "-c", "windows.appendAtomically=false"] if hm._is_windows() else ["git"]
-        )
-        sync_mock.assert_called_once_with(expected_git_cmd, PROJECT_ROOT)
-        captured = capsys.readouterr()
-        assert "Already up to date!" in captured.out
+        commands = [" ".join(str(a) for a in c.args[0]) for c in mock_run.call_args_list]
+        # Compared against official main via FETCH_HEAD, never origin/main.
+        assert any("rev-list HEAD..FETCH_HEAD" in c for c in commands), commands
+        assert not any("rev-list HEAD..origin/main" in c for c in commands), commands
+        # Legacy origin-push upstream sync is not used on the FETCH_HEAD path.
+        sync_mock.assert_not_called()
 
     def test_update_non_interactive_runs_safe_config_migrations(self, mock_args, capsys):
         """Dashboard/web updates apply non-interactive migrations before restart."""
@@ -756,6 +761,680 @@ def test_is_termux_env_true_for_termux_prefix():
     from hermes_cli import main as hm
 
     assert hm._is_termux_env({"PREFIX": "/data/data/com.termux/files/usr"}) is True
+
+
+FORK_ORIGIN = "git@github.com:someuser/hermes-agent.git"
+OFFICIAL_HTTPS = "https://github.com/NousResearch/hermes-agent.git"
+
+
+class TestResolveForkMainSource:
+    """Unit coverage for the shared fork/main source policy."""
+
+    def test_fork_on_main_selects_official_https_and_fetch_head(self):
+        from hermes_cli import main as hm
+
+        assert hm._resolve_fork_main_source(FORK_ORIGIN, "main") == (
+            OFFICIAL_HTTPS,
+            "FETCH_HEAD",
+        )
+
+    def test_fork_on_non_main_returns_none(self):
+        from hermes_cli import main as hm
+
+        # An explicit non-main branch on a fork keeps origin/<branch> behavior.
+        assert hm._resolve_fork_main_source(FORK_ORIGIN, "bb/gui") is None
+
+    def test_official_origin_returns_none(self):
+        from hermes_cli import main as hm
+
+        assert hm._resolve_fork_main_source(OFFICIAL_HTTPS, "main") is None
+        assert (
+            hm._resolve_fork_main_source(
+                "git@github.com:NousResearch/hermes-agent.git", "main"
+            )
+            is None
+        )
+
+    def test_official_origin_lowercase_and_ssh_forms_return_none(self):
+        """Official origin must be recognized case-insensitively across HTTPS,
+        scp-style and ssh:// forms — otherwise a legitimate official checkout on
+        main would be misclassified as a fork and rerouted to FETCH_HEAD instead
+        of keeping origin/main. Mirrors Desktop's canonicalGitHubRemote."""
+        from hermes_cli import main as hm
+
+        official_forms = [
+            # Lowercased owner/repo (git normalizes case; users type either).
+            "https://github.com/nousresearch/hermes-agent.git",
+            "git@github.com:nousresearch/hermes-agent.git",
+            # Uppercased host + mixed-case repo.
+            "https://GITHUB.COM/NousResearch/Hermes-Agent.git",
+            # ssh:// scheme form, with and without .git.
+            "ssh://git@github.com/NousResearch/hermes-agent.git",
+            "ssh://git@github.com/nousresearch/hermes-agent",
+            # Uppercased host in the ssh:// scheme form — the authority (incl.
+            # ``git@`` userinfo) must be dropped and the host lowercased, so this
+            # canonicalizes to the official repo (regression: netloc kept the
+            # ``git@`` and misclassified it as a fork).
+            "ssh://git@GITHUB.COM/NousResearch/hermes-agent.git",
+            # Uppercased host in the scp-style form — the prefix match must be
+            # case-insensitive (regression: a case-sensitive ``git@github.com:``
+            # check let ``git@GITHUB.COM:...`` fall through and misclassify a
+            # valid official remote as a fork).
+            "git@GITHUB.COM:NousResearch/hermes-agent.git",
+            # HTTPS carrying userinfo — the ``user@`` is dropped like Desktop's
+            # URL.hostname.
+            "https://user@github.com/NousResearch/hermes-agent.git",
+            # Uppercased ``.GIT`` suffix — the suffix strip must be
+            # case-insensitive (regression: a case-sensitive ``.git`` check left
+            # ``hermes-agent.GIT`` with a trailing ``.git`` after lowercasing and
+            # misclassified a valid official remote as a fork).
+            "git@github.com:NousResearch/hermes-agent.GIT",
+            "https://github.com/NousResearch/hermes-agent.GIT",
+        ]
+        for origin in official_forms:
+            assert hm._is_fork(origin) is False, origin
+            assert hm._resolve_fork_main_source(origin, "main") is None, origin
+
+    def test_fork_ssh_form_on_main_reroutes_to_official(self):
+        """A fork in ssh:// form on main still reroutes to official HTTPS +
+        FETCH_HEAD (the canonicalization must not accidentally whitelist forks)."""
+        from hermes_cli import main as hm
+
+        fork_ssh = "ssh://git@github.com/someuser/hermes-agent.git"
+        assert hm._is_fork(fork_ssh) is True
+        assert hm._resolve_fork_main_source(fork_ssh, "main") == (
+            OFFICIAL_HTTPS,
+            "FETCH_HEAD",
+        )
+
+    def test_unknown_or_empty_origin_returns_none(self):
+        from hermes_cli import main as hm
+
+        assert hm._resolve_fork_main_source("", "main") is None
+        assert hm._resolve_fork_main_source(None, "main") is None
+
+
+class TestCmdUpdateForkMainApply:
+    """Fork-on-main apply path follows official HTTPS via FETCH_HEAD.
+
+    Evidence: a personal-fork checkout on main whose origin is an unreachable
+    SSH URL used to `git fetch origin main` and die with Permission denied.
+    The apply path must instead fetch official main over HTTPS directly into
+    FETCH_HEAD and compare/merge/reset against it — never touching origin.
+    """
+
+    @staticmethod
+    def _fork_side_effect(*, commit_count="1", ff_ok=True, current_branch="main"):
+        def side_effect(cmd, **kwargs):
+            joined = " ".join(str(c) for c in cmd)
+
+            if "rev-parse" in joined and "--abbrev-ref" in joined:
+                return subprocess.CompletedProcess(cmd, 0, stdout=f"{current_branch}\n", stderr="")
+            if "merge" in joined and "--ff-only" in joined:
+                rc = 0 if ff_ok else 1
+                return subprocess.CompletedProcess(cmd, rc, stdout="", stderr="not fast-forward")
+            if "rev-list" in joined:
+                return subprocess.CompletedProcess(cmd, 0, stdout=f"{commit_count}\n", stderr="")
+            return subprocess.CompletedProcess(cmd, 0, stdout="", stderr="")
+
+        return side_effect
+
+    @patch("shutil.which", return_value=None)
+    @patch("subprocess.run")
+    def test_fork_main_fetches_official_https_not_origin(
+        self, mock_run, _mock_which, mock_args, capsys
+    ):
+        from hermes_cli import main as hm
+
+        mock_run.side_effect = self._fork_side_effect(commit_count="2", ff_ok=True)
+
+        with patch.object(hm, "_get_origin_url", return_value=FORK_ORIGIN), patch.object(
+            hm, "_sync_with_upstream_if_needed"
+        ) as sync_mock:
+            cmd_update(mock_args)
+
+        commands = [" ".join(str(a) for a in c.args[0]) for c in mock_run.call_args_list]
+
+        # Fetch must hit the official HTTPS repo, never the fork's origin.
+        fetch_cmds = [c for c in commands if "fetch" in c.split()]
+        assert any(OFFICIAL_HTTPS in c and c.endswith(" main") for c in fetch_cmds), fetch_cmds
+        assert not any("fetch origin" in c for c in fetch_cmds), fetch_cmds
+
+        # rev-list and the ff-only merge both target FETCH_HEAD.
+        assert any("rev-list HEAD..FETCH_HEAD" in c for c in commands), commands
+        assert any("merge --ff-only FETCH_HEAD" in c for c in commands), commands
+        assert not any("origin/main" in c for c in commands), commands
+
+        # No upstream-sync (push/remote-mutation) on the FETCH_HEAD path.
+        sync_mock.assert_not_called()
+
+        # Progress output must name the official repository, not "origin" — the
+        # fork/main path never fetches origin.
+        out = capsys.readouterr().out
+        assert "official repository" in out, out
+        assert "from origin" not in out, out
+
+    @patch("shutil.which", return_value=None)
+    @patch("subprocess.run")
+    def test_fork_main_fetch_failure_message_names_official_not_origin(
+        self, mock_run, _mock_which, mock_args, capsys
+    ):
+        """A failed official fetch on fork/main must not claim it failed "from
+        origin" — the message should name the official repository accurately."""
+        from hermes_cli import main as hm
+
+        def side_effect(cmd, **kwargs):
+            joined = " ".join(str(c) for c in cmd)
+            if "rev-parse" in joined and "--abbrev-ref" in joined:
+                return subprocess.CompletedProcess(cmd, 0, stdout="main\n", stderr="")
+            if "fetch" in joined:
+                # Generic failure (not host/auth) → exercises the source-labeled
+                # "Failed to fetch updates from ..." branch.
+                return subprocess.CompletedProcess(cmd, 1, stdout="", stderr="fatal: boom\n")
+            return subprocess.CompletedProcess(cmd, 0, stdout="", stderr="")
+
+        mock_run.side_effect = side_effect
+
+        with patch.object(hm, "_get_origin_url", return_value=FORK_ORIGIN), patch.object(
+            hm, "_sync_with_upstream_if_needed"
+        ):
+            with pytest.raises(SystemExit) as exc_info:
+                cmd_update(mock_args)
+        assert exc_info.value.code == 1
+
+        out = capsys.readouterr().out
+        assert "official repository" in out, out
+        assert "from origin" not in out, out
+
+    @patch("shutil.which", return_value=None)
+    @patch("subprocess.run")
+    def test_fork_main_divergence_resets_to_fetch_head(
+        self, mock_run, _mock_which, mock_args, capsys
+    ):
+        from hermes_cli import main as hm
+
+        mock_run.side_effect = self._fork_side_effect(commit_count="3", ff_ok=False)
+
+        with patch.object(hm, "_get_origin_url", return_value=FORK_ORIGIN), patch.object(
+            hm, "_sync_with_upstream_if_needed"
+        ):
+            cmd_update(mock_args)
+
+        commands = [" ".join(str(a) for a in c.args[0]) for c in mock_run.call_args_list]
+        # Divergence fallback resets to FETCH_HEAD, not origin/main.
+        assert any("reset --hard FETCH_HEAD" in c for c in commands), commands
+        assert not any("reset --hard origin/main" in c for c in commands), commands
+
+    @patch("shutil.which", return_value=None)
+    @patch("subprocess.run")
+    def test_fork_main_up_to_date_skips_upstream_sync(
+        self, mock_run, _mock_which, mock_args, capsys
+    ):
+        from hermes_cli import main as hm
+
+        mock_run.side_effect = self._fork_side_effect(commit_count="0")
+
+        with patch.object(hm, "_get_origin_url", return_value=FORK_ORIGIN), patch.object(
+            hm, "_sync_with_upstream_if_needed"
+        ) as sync_mock:
+            cmd_update(mock_args)
+
+        # Already compared against official main via FETCH_HEAD — must not run
+        # the legacy origin-push upstream sync.
+        sync_mock.assert_not_called()
+        assert "Already up to date!" in capsys.readouterr().out
+
+    @patch("shutil.which", return_value=None)
+    @patch("subprocess.run")
+    def test_fork_main_bootstraps_missing_local_branch_from_fetch_head(
+        self, mock_run, _mock_which, capsys
+    ):
+        """When HEAD isn't on main and main is absent locally, `checkout -B main`
+        must bootstrap from FETCH_HEAD, not origin/main."""
+        from hermes_cli import main as hm
+
+        def side_effect(cmd, **kwargs):
+            joined = " ".join(str(c) for c in cmd)
+            if "rev-parse" in joined and "--abbrev-ref" in joined:
+                return subprocess.CompletedProcess(cmd, 0, stdout="HEAD\n", stderr="")
+            # `git checkout main` (no -B) fails: branch absent locally.
+            if "checkout" in joined and "-B" not in joined and "rev-parse" not in joined:
+                return subprocess.CompletedProcess(cmd, 128, stdout="", stderr="no such branch")
+            if "rev-list" in joined:
+                return subprocess.CompletedProcess(cmd, 0, stdout="1\n", stderr="")
+            return subprocess.CompletedProcess(cmd, 0, stdout="", stderr="")
+
+        mock_run.side_effect = side_effect
+        args = SimpleNamespace()
+
+        with patch.object(hm, "_get_origin_url", return_value=FORK_ORIGIN), patch.object(
+            hm, "_sync_with_upstream_if_needed"
+        ), patch.object(hm, "_stash_local_changes_if_needed", return_value=None):
+            cmd_update(args)
+
+        commands = [" ".join(str(a) for a in c.args[0]) for c in mock_run.call_args_list]
+        assert any("checkout -B main FETCH_HEAD" in c for c in commands), commands
+        assert not any("checkout -B main origin/main" in c for c in commands), commands
+
+    @patch("shutil.which", return_value=None)
+    @patch("subprocess.run")
+    def test_non_fork_official_origin_keeps_origin_branch(
+        self, mock_run, _mock_which, mock_args, capsys
+    ):
+        """An official-origin checkout keeps the normal origin/main behavior."""
+        from hermes_cli import main as hm
+
+        mock_run.side_effect = _make_run_side_effect(
+            branch="main", verify_ok=True, commit_count="2"
+        )
+
+        with patch.object(hm, "_get_origin_url", return_value=OFFICIAL_HTTPS):
+            cmd_update(mock_args)
+
+        commands = [" ".join(str(a) for a in c.args[0]) for c in mock_run.call_args_list]
+        assert any("fetch origin main" in c for c in commands), commands
+        assert any("merge --ff-only origin/main" in c for c in commands), commands
+        assert not any("FETCH_HEAD" in c for c in commands), commands
+
+    @patch("shutil.which", return_value=None)
+    @patch("subprocess.run")
+    def test_fork_non_main_apply_keeps_origin_branch_not_fetch_head(
+        self, mock_run, _mock_which, capsys
+    ):
+        """A fork on an explicit non-main branch keeps origin/<branch>.
+
+        The fork/main direct-HTTPS reroute is scoped to `main` only. On a fork
+        checkout being updated against `bb/gui`, apply must merge origin/bb/gui
+        and must never fetch the official repo or compare against FETCH_HEAD."""
+        from hermes_cli import main as hm
+
+        def side_effect(cmd, **kwargs):
+            joined = " ".join(str(c) for c in cmd)
+            if "rev-parse" in joined and "--abbrev-ref" in joined:
+                return subprocess.CompletedProcess(cmd, 0, stdout="bb/gui\n", stderr="")
+            if "merge" in joined and "--ff-only" in joined:
+                return subprocess.CompletedProcess(cmd, 0, stdout="", stderr="")
+            if "rev-list" in joined:
+                return subprocess.CompletedProcess(cmd, 0, stdout="2\n", stderr="")
+            return subprocess.CompletedProcess(cmd, 0, stdout="", stderr="")
+
+        mock_run.side_effect = side_effect
+        args = SimpleNamespace(branch="bb/gui")
+
+        with patch.object(hm, "_get_origin_url", return_value=FORK_ORIGIN):
+            cmd_update(args)
+
+        commands = [" ".join(str(a) for a in c.args[0]) for c in mock_run.call_args_list]
+        # Compare/merge target origin/bb/gui, never the official repo or FETCH_HEAD.
+        assert any("merge --ff-only origin/bb/gui" in c for c in commands), commands
+        assert any("rev-list HEAD..origin/bb/gui" in c for c in commands), commands
+        assert not any("FETCH_HEAD" in c for c in commands), commands
+        assert not any(OFFICIAL_HTTPS in c for c in commands), commands
+
+    @patch("shutil.which", return_value=None)
+    @patch("subprocess.run")
+    def test_fork_main_apply_shallow_deepens_official_fetch(
+        self, mock_run, _mock_which, mock_args, capsys
+    ):
+        """On a shallow install the apply path counts commits and ff-merges
+        FETCH_HEAD, so it needs the same --deepen 500 the --check path uses to
+        establish a merge-base (bogus count + failed ff-only otherwise). Deepen
+        only while merge-base is still absent."""
+        from hermes_cli import main as hm
+
+        merge_base_calls = {"n": 0}
+
+        def side_effect(cmd, **kwargs):
+            joined = " ".join(str(c) for c in cmd)
+            if "rev-parse" in joined and "--is-shallow-repository" in joined:
+                return subprocess.CompletedProcess(cmd, 0, stdout="true\n", stderr="")
+            if "merge-base" in joined:
+                merge_base_calls["n"] += 1
+                # Absent pre-fetch (deepen), present after deepen.
+                rc = 1 if merge_base_calls["n"] == 1 else 0
+                return subprocess.CompletedProcess(cmd, rc, stdout="", stderr="")
+            if "rev-parse" in joined and "--abbrev-ref" in joined:
+                return subprocess.CompletedProcess(cmd, 0, stdout="main\n", stderr="")
+            if "merge" in joined and "--ff-only" in joined:
+                return subprocess.CompletedProcess(cmd, 0, stdout="", stderr="")
+            if "rev-list" in joined:
+                return subprocess.CompletedProcess(cmd, 0, stdout="4\n", stderr="")
+            return subprocess.CompletedProcess(cmd, 0, stdout="", stderr="")
+
+        mock_run.side_effect = side_effect
+
+        with patch.object(hm, "_get_origin_url", return_value=FORK_ORIGIN), patch.object(
+            hm, "_sync_with_upstream_if_needed"
+        ):
+            cmd_update(mock_args)
+
+        commands = [" ".join(str(a) for a in c.args[0]) for c in mock_run.call_args_list]
+        fetch_cmds = [c for c in commands if "fetch" in c.split() and OFFICIAL_HTTPS in c]
+        assert fetch_cmds, commands
+        assert all("--deepen 500" in c for c in fetch_cmds), fetch_cmds
+        # ff-only still merges FETCH_HEAD (deepen made it a real fast-forward).
+        assert any("merge --ff-only FETCH_HEAD" in c for c in commands), commands
+
+    @patch("shutil.which", return_value=None)
+    @patch("subprocess.run")
+    def test_fork_main_apply_shallow_skips_deepen_when_merge_base_exists(
+        self, mock_run, _mock_which, mock_args, capsys
+    ):
+        """A prior apply/check already deepened the boundary → merge-base exists
+        → the apply fetch is plain, no --deepen, so history stays bounded."""
+        from hermes_cli import main as hm
+
+        def side_effect(cmd, **kwargs):
+            joined = " ".join(str(c) for c in cmd)
+            if "rev-parse" in joined and "--is-shallow-repository" in joined:
+                return subprocess.CompletedProcess(cmd, 0, stdout="true\n", stderr="")
+            if "merge-base" in joined:
+                return subprocess.CompletedProcess(cmd, 0, stdout="deadbeef\n", stderr="")
+            if "rev-parse" in joined and "--abbrev-ref" in joined:
+                return subprocess.CompletedProcess(cmd, 0, stdout="main\n", stderr="")
+            if "merge" in joined and "--ff-only" in joined:
+                return subprocess.CompletedProcess(cmd, 0, stdout="", stderr="")
+            if "rev-list" in joined:
+                return subprocess.CompletedProcess(cmd, 0, stdout="2\n", stderr="")
+            return subprocess.CompletedProcess(cmd, 0, stdout="", stderr="")
+
+        mock_run.side_effect = side_effect
+
+        with patch.object(hm, "_get_origin_url", return_value=FORK_ORIGIN), patch.object(
+            hm, "_sync_with_upstream_if_needed"
+        ):
+            cmd_update(mock_args)
+
+        commands = [" ".join(str(a) for a in c.args[0]) for c in mock_run.call_args_list]
+        fetch_cmds = [c for c in commands if "fetch" in c.split() and OFFICIAL_HTTPS in c]
+        assert fetch_cmds, commands
+        assert not any("--deepen" in c for c in fetch_cmds), fetch_cmds
+
+    @patch("shutil.which", return_value=None)
+    @patch("subprocess.run")
+    def test_fork_main_apply_shallow_over_500_behind_uses_presence_only_count(
+        self, mock_run, _mock_which, mock_args, capsys
+    ):
+        """A fork more than 500 commits behind official main: --deepen 500 is
+        insufficient, so merge-base stays missing even after the fetch. The apply
+        path must NOT run `rev-list HEAD..FETCH_HEAD --count` (it would walk the
+        unrelated fetched ancestry and report a bogus number) — it falls back to
+        a presence-only SHA compare, then resets --hard to FETCH_HEAD. It must
+        not crash and must not report a bogus count."""
+        from hermes_cli import main as hm
+
+        state = {"reset_done": False}
+
+        def side_effect(cmd, **kwargs):
+            joined = " ".join(str(c) for c in cmd)
+            if "reset" in joined and "--hard" in joined:
+                state["reset_done"] = True
+                return subprocess.CompletedProcess(cmd, 0, stdout="", stderr="")
+            if "rev-parse" in joined and "--is-shallow-repository" in joined:
+                return subprocess.CompletedProcess(cmd, 0, stdout="true\n", stderr="")
+            if "merge-base" in joined:
+                # Never a merge-base — even after --deepen 500 (fork >500 behind).
+                return subprocess.CompletedProcess(cmd, 1, stdout="", stderr="")
+            if "rev-parse" in joined and "--abbrev-ref" in joined:
+                return subprocess.CompletedProcess(cmd, 0, stdout="main\n", stderr="")
+            if "rev-parse" in joined and "FETCH_HEAD" in joined:
+                return subprocess.CompletedProcess(cmd, 0, stdout="bbbbbbb\n", stderr="")
+            if "rev-parse" in joined and "HEAD" in joined:
+                # Upstream's #79678 no-op guard compares pre-pull vs post-pull
+                # HEAD. Model the real semantics: HEAD only moves when
+                # `reset --hard FETCH_HEAD` has run, so answer aaaaaaa before
+                # the reset and bbbbbbb after — the presence-only compare (pre)
+                # still sees a != b, and the no-op guard (post) sees movement.
+                sha = "bbbbbbb" if state["reset_done"] else "aaaaaaa"
+                return subprocess.CompletedProcess(cmd, 0, stdout=f"{sha}\n", stderr="")
+            if "merge" in joined and "--ff-only" in joined:
+                # No merge-base → ff-only cannot apply.
+                return subprocess.CompletedProcess(cmd, 1, stdout="", stderr="not fast-forward")
+            if "rev-list" in joined and "--count" in joined:
+                # If the guard failed and this ran, it would hand back a bogus
+                # 500 (the deepen depth). The test asserts it is never invoked.
+                return subprocess.CompletedProcess(cmd, 0, stdout="500\n", stderr="")
+            return subprocess.CompletedProcess(cmd, 0, stdout="", stderr="")
+
+        mock_run.side_effect = side_effect
+
+        with patch.object(hm, "_get_origin_url", return_value=FORK_ORIGIN), patch.object(
+            hm, "_sync_with_upstream_if_needed"
+        ):
+            # Must not raise / crash.
+            cmd_update(mock_args)
+
+        commands = [" ".join(str(a) for a in c.args[0]) for c in mock_run.call_args_list]
+        # The bogus-count rev-list is skipped entirely.
+        assert not any(
+            "rev-list HEAD..FETCH_HEAD --count" in c for c in commands
+        ), commands
+        # Presence-only compare drives the update, which then resets to the
+        # official tip (ff-only can't apply without a merge-base).
+        assert any("reset --hard FETCH_HEAD" in c for c in commands), commands
+        # And it must never surface the bogus "500 commit(s)" count.
+        out = capsys.readouterr().out
+        assert "500 new commit" not in out, out
+        assert "500 commits behind" not in out, out
+
+
+class TestCmdUpdateCheckForkMain:
+    """`hermes update --check` on a fork/main follows official HTTPS + FETCH_HEAD."""
+
+    @staticmethod
+    def _check_side_effect(*, commit_count="2", verify_ok=True):
+        def side_effect(cmd, **kwargs):
+            joined = " ".join(str(c) for c in cmd)
+            if "rev-parse" in joined and "--is-shallow-repository" in joined:
+                return subprocess.CompletedProcess(cmd, 0, stdout="false\n", stderr="")
+            if "rev-parse" in joined and "--verify" in joined:
+                return subprocess.CompletedProcess(cmd, 0 if verify_ok else 1, stdout="", stderr="")
+            if "rev-list" in joined:
+                return subprocess.CompletedProcess(cmd, 0, stdout=f"{commit_count}\n", stderr="")
+            return subprocess.CompletedProcess(cmd, 0, stdout="", stderr="")
+
+        return side_effect
+
+    @patch("hermes_cli.config.detect_install_method", return_value="git")
+    @patch("subprocess.run")
+    def test_check_fork_main_uses_official_https_and_fetch_head(
+        self, mock_run, _mock_method, capsys
+    ):
+        from hermes_cli import main as hm
+
+        mock_run.side_effect = self._check_side_effect(commit_count="4")
+        args = SimpleNamespace(check=True, branch=None)
+
+        with patch.object(hm, "_get_origin_url", return_value=FORK_ORIGIN):
+            cmd_update(args)
+
+        commands = [" ".join(str(a) for a in c.args[0]) for c in mock_run.call_args_list]
+        fetch_cmds = [c for c in commands if "fetch" in c]
+        # Fetch official HTTPS directly — never origin, never upstream.
+        assert any(OFFICIAL_HTTPS in c for c in fetch_cmds), fetch_cmds
+        assert not any("fetch" in c and "origin" in c for c in commands), commands
+        assert not any("fetch" in c and "upstream" in c for c in commands), commands
+        # Verify + rev-list compare against FETCH_HEAD.
+        assert any("--verify" in c and "FETCH_HEAD" in c for c in commands), commands
+        assert any("rev-list HEAD..FETCH_HEAD" in c for c in commands), commands
+
+        out = capsys.readouterr().out
+        assert "4 commits behind" in out
+
+    @patch("hermes_cli.config.detect_install_method", return_value="git")
+    @patch("subprocess.run")
+    def test_check_non_fork_main_still_prefers_upstream_then_origin(
+        self, mock_run, _mock_method, capsys
+    ):
+        """Official-origin --check does not use the fork/main direct-HTTPS fetch."""
+        from hermes_cli import main as hm
+
+        mock_run.side_effect = self._check_side_effect(commit_count="0")
+        args = SimpleNamespace(check=True, branch=None)
+
+        with patch.object(hm, "_get_origin_url", return_value=OFFICIAL_HTTPS):
+            cmd_update(args)
+
+        commands = [" ".join(str(a) for a in c.args[0]) for c in mock_run.call_args_list]
+        # Not a fork → the fork/main direct-HTTPS fetch is not used.
+        assert not any(
+            OFFICIAL_HTTPS in c and "fetch" in c for c in commands
+        ), commands
+        assert not any("rev-list HEAD..FETCH_HEAD" in c for c in commands), commands
+
+    @patch("hermes_cli.config.detect_install_method", return_value="git")
+    @patch("subprocess.run")
+    def test_check_fork_non_main_keeps_origin_branch_not_fetch_head(
+        self, mock_run, _mock_method, capsys
+    ):
+        """`--check --branch bb/gui` on a fork compares origin/bb/gui.
+
+        The fork/main direct-HTTPS reroute is main-only; a non-main branch on a
+        fork keeps the origin/<branch> compare and never fetches official HTTPS
+        or compares against FETCH_HEAD."""
+        from hermes_cli import main as hm
+
+        def side_effect(cmd, **kwargs):
+            joined = " ".join(str(c) for c in cmd)
+            if "rev-parse" in joined and "--verify" in joined:
+                return subprocess.CompletedProcess(cmd, 0, stdout="", stderr="")
+            if "rev-list" in joined:
+                return subprocess.CompletedProcess(cmd, 0, stdout="3\n", stderr="")
+            return subprocess.CompletedProcess(cmd, 0, stdout="", stderr="")
+
+        mock_run.side_effect = side_effect
+        args = SimpleNamespace(check=True, branch="bb/gui")
+
+        with patch.object(hm, "_get_origin_url", return_value=FORK_ORIGIN):
+            cmd_update(args)
+
+        commands = [" ".join(str(a) for a in c.args[0]) for c in mock_run.call_args_list]
+        # Compare against origin/bb/gui; never official HTTPS or FETCH_HEAD.
+        rev_list_cmds = [c for c in commands if "rev-list" in c]
+        assert any("origin/bb/gui" in c for c in rev_list_cmds), rev_list_cmds
+        assert not any("FETCH_HEAD" in c for c in commands), commands
+        assert not any(OFFICIAL_HTTPS in c and "fetch" in c for c in commands), commands
+        # Non-main branch skips the upstream probe entirely.
+        assert not any("fetch" in c and "upstream" in c for c in commands), commands
+
+    @patch("hermes_cli.config.detect_install_method", return_value="git")
+    @patch("subprocess.run")
+    def test_check_fork_main_shallow_deepens_then_reports_real_count(
+        self, mock_run, _mock_method, capsys
+    ):
+        """Shallow fork/main --check --deepens (not --depth 1) the official fetch
+        AND, once the deepen establishes a merge-base, reports the real count
+        ("276 commits behind") rather than the presence-only "behind FETCH_HEAD"
+        fallback. merge-base is absent pre-fetch (no shared history yet) and
+        present post-deepen — modeled with a stateful counter."""
+        from hermes_cli import main as hm
+
+        merge_base_calls = {"n": 0}
+
+        def side_effect(cmd, **kwargs):
+            joined = " ".join(str(c) for c in cmd)
+            if "rev-parse" in joined and "--is-shallow-repository" in joined:
+                return subprocess.CompletedProcess(cmd, 0, stdout="true\n", stderr="")
+            if "merge-base" in joined:
+                merge_base_calls["n"] += 1
+                # 1st (pre-fetch): no merge-base yet → deepen.
+                # 2nd (post-deepen): merge-base found → real count path.
+                rc = 1 if merge_base_calls["n"] == 1 else 0
+                return subprocess.CompletedProcess(cmd, rc, stdout="", stderr="")
+            if "rev-parse" in joined and "--verify" in joined:
+                return subprocess.CompletedProcess(cmd, 0, stdout="", stderr="")
+            if "rev-list" in joined:
+                return subprocess.CompletedProcess(cmd, 0, stdout="276\n", stderr="")
+            return subprocess.CompletedProcess(cmd, 0, stdout="", stderr="")
+
+        mock_run.side_effect = side_effect
+        args = SimpleNamespace(check=True, branch=None)
+
+        with patch.object(hm, "_get_origin_url", return_value=FORK_ORIGIN):
+            cmd_update(args)
+
+        commands = [" ".join(str(a) for a in c.args[0]) for c in mock_run.call_args_list]
+        fetch_cmds = [c for c in commands if "fetch" in c and OFFICIAL_HTTPS in c]
+        assert fetch_cmds, commands
+        # The official fetch uses --deepen 500, never a shallow --depth 1.
+        assert all("--deepen 500" in c for c in fetch_cmds), fetch_cmds
+        assert not any("--depth 1" in c for c in fetch_cmds), fetch_cmds
+        # A real rev-list count runs and the count — not presence-only — is shown.
+        assert any("rev-list HEAD..FETCH_HEAD" in c for c in commands), commands
+        out = capsys.readouterr().out
+        assert "276 commits behind" in out
+        assert "behind FETCH_HEAD)." not in out
+
+    @patch("hermes_cli.config.detect_install_method", return_value="git")
+    @patch("subprocess.run")
+    def test_check_fork_main_shallow_skips_deepen_when_merge_base_exists(
+        self, mock_run, _mock_method, capsys
+    ):
+        """Second/later check: merge-base already exists (a prior deepen made the
+        boundary deep enough), so the fetch is plain — no --deepen — to avoid
+        stacking another 500 layers on every check. The real count still works."""
+        from hermes_cli import main as hm
+
+        def side_effect(cmd, **kwargs):
+            joined = " ".join(str(c) for c in cmd)
+            if "rev-parse" in joined and "--is-shallow-repository" in joined:
+                return subprocess.CompletedProcess(cmd, 0, stdout="true\n", stderr="")
+            if "merge-base" in joined:
+                # merge-base present on every probe → never deepen.
+                return subprocess.CompletedProcess(cmd, 0, stdout="deadbeef\n", stderr="")
+            if "rev-parse" in joined and "--verify" in joined:
+                return subprocess.CompletedProcess(cmd, 0, stdout="", stderr="")
+            if "rev-list" in joined:
+                return subprocess.CompletedProcess(cmd, 0, stdout="3\n", stderr="")
+            return subprocess.CompletedProcess(cmd, 0, stdout="", stderr="")
+
+        mock_run.side_effect = side_effect
+        args = SimpleNamespace(check=True, branch=None)
+
+        with patch.object(hm, "_get_origin_url", return_value=FORK_ORIGIN):
+            cmd_update(args)
+
+        commands = [" ".join(str(a) for a in c.args[0]) for c in mock_run.call_args_list]
+        fetch_cmds = [c for c in commands if "fetch" in c and OFFICIAL_HTTPS in c]
+        assert fetch_cmds, commands
+        # No --deepen — the boundary is already deep enough (bounded history).
+        assert not any("--deepen" in c for c in fetch_cmds), fetch_cmds
+        assert not any("--depth 1" in c for c in fetch_cmds), fetch_cmds
+        out = capsys.readouterr().out
+        assert "3 commits behind" in out
+
+    @patch("hermes_cli.config.detect_install_method", return_value="git")
+    @patch("subprocess.run")
+    def test_check_non_fork_shallow_still_uses_depth_one(
+        self, mock_run, _mock_method, capsys
+    ):
+        """A non-fork shallow --check keeps --depth 1 for the origin fetch — only
+        the cross-remote fork/main path needs --deepen."""
+        from hermes_cli import main as hm
+
+        def side_effect(cmd, **kwargs):
+            joined = " ".join(str(c) for c in cmd)
+            if "rev-parse" in joined and "--is-shallow-repository" in joined:
+                return subprocess.CompletedProcess(cmd, 0, stdout="true\n", stderr="")
+            if "remote" in joined and "get-url" in joined and "upstream" in joined:
+                return subprocess.CompletedProcess(cmd, 1, stdout="", stderr="")
+            if "rev-parse" in joined and "--verify" in joined:
+                return subprocess.CompletedProcess(cmd, 0, stdout="", stderr="")
+            if "rev-list" in joined:
+                return subprocess.CompletedProcess(cmd, 0, stdout="2\n", stderr="")
+            return subprocess.CompletedProcess(cmd, 0, stdout="", stderr="")
+
+        mock_run.side_effect = side_effect
+        args = SimpleNamespace(check=True, branch=None)
+
+        with patch.object(hm, "_get_origin_url", return_value=OFFICIAL_HTTPS):
+            cmd_update(args)
+
+        commands = [" ".join(str(a) for a in c.args[0]) for c in mock_run.call_args_list]
+        origin_fetch = [c for c in commands if "fetch" in c and "origin" in c]
+        assert origin_fetch, commands
+        assert all("--depth 1" in c for c in origin_fetch), origin_fetch
+        assert not any("--deepen" in c for c in origin_fetch), origin_fetch
 
 
 def test_load_installable_optional_extras_supports_termux_group(tmp_path, monkeypatch):

@@ -1494,7 +1494,56 @@ OFFICIAL_REPO_URLS = {
 
 OFFICIAL_REPO_URL = "https://github.com/NousResearch/hermes-agent.git"
 
+# Canonical form (host/owner/repo, lowercased, no trailing slash, no .git) of
+# the official repo, for case-insensitive origin comparison across HTTPS,
+# scp-style ``git@github.com:`` and ``ssh://git@github.com/`` URL forms. Kept
+# byte-identical to Desktop's OFFICIAL_REPO_CANONICAL in update-remote.ts so
+# both surfaces classify the same origin the same way.
+OFFICIAL_REPO_CANONICAL = "github.com/nousresearch/hermes-agent"
+
 SKIP_UPSTREAM_PROMPT_FILE = ".skip_upstream_prompt"
+
+
+def _canonical_github_remote(url: Optional[str]) -> str:
+    """Normalize a GitHub remote URL to ``host/owner/repo``.
+
+    Mirrors Desktop's ``canonicalGitHubRemote`` (update-remote.ts): HTTPS,
+    scp-style ``git@github.com:owner/repo`` and ``ssh://git@github.com/owner/repo``
+    forms of the same repository all canonicalize to the same lowercased
+    ``host/owner/repo`` string (no trailing slash, no ``.git`` suffix), so they
+    compare equal. Empty / unrecognizable input canonicalizes to ``""``.
+    """
+    if not url:
+        return ""
+    from urllib.parse import urlparse
+
+    value = str(url).strip()
+    # Match the scp-style / ssh:// GitHub prefixes case-insensitively — the
+    # scp-style form has no scheme, so urlparse can't lowercase its host for us,
+    # and ``git@GITHUB.COM:owner/repo`` is a valid official remote that must not
+    # be misread as a fork. Prefix lengths are case-independent, so slice the
+    # original ``value`` by the known prefix length.
+    lower = value.lower()
+    if lower.startswith("git@github.com:"):
+        value = "github.com/" + value[len("git@github.com:"):]
+    elif lower.startswith("ssh://git@github.com/"):
+        value = "github.com/" + value[len("ssh://git@github.com/"):]
+    else:
+        parsed = urlparse(value)
+        # Use hostname (not netloc) so any ``user@`` / ``:port`` in the
+        # authority is dropped — equivalent to Desktop's ``URL.hostname``. This
+        # matters for uppercased-scheme forms like
+        # ``ssh://git@GITHUB.COM/owner/repo`` and HTTPS URLs that carry
+        # userinfo, which must still canonicalize to ``github.com/owner/repo``.
+        if parsed.hostname and parsed.path:
+            value = f"{parsed.hostname}{parsed.path}"
+    value = value.strip().rstrip("/")
+    # Strip the ``.git`` suffix case-insensitively — git accepts ``repo.GIT``
+    # and it must canonicalize the same as ``repo`` so a valid official remote
+    # isn't misread as a fork. (The trailing 4 chars are ``.git`` in some case.)
+    if value.lower().endswith(".git"):
+        value = value[:-4]
+    return value.lower()
 
 def _get_origin_url(git_cmd: list[str], cwd: Path) -> Optional[str]:
     """Get the URL of the origin remote, or None if not set."""
@@ -1512,20 +1561,63 @@ def _get_origin_url(git_cmd: list[str], cwd: Path) -> Optional[str]:
     return None
 
 def _is_fork(origin_url: Optional[str]) -> bool:
-    """Check if the origin remote points to a fork (not the official repo)."""
-    if not origin_url:
+    """Check if the origin remote points to a fork (not the official repo).
+
+    Canonicalizes the origin URL (case-insensitive; HTTPS, scp-style and
+    ``ssh://`` GitHub forms all compare equal) against the official repo, so a
+    legitimate official origin in any of those forms is NOT treated as a fork
+    and keeps its normal ``origin/<branch>`` behavior. An empty / unrecognizable
+    origin canonicalizes to ``""`` and is treated as non-fork (keep ``origin``).
+    """
+    canonical = _canonical_github_remote(origin_url)
+    if canonical == "":
         return False
-    # Normalize URL for comparison (strip trailing .git if present)
-    normalized = origin_url.rstrip("/")
-    if normalized.endswith(".git"):
-        normalized = normalized[:-4]
-    for official in OFFICIAL_REPO_URLS:
-        official_normalized = official.rstrip("/")
-        if official_normalized.endswith(".git"):
-            official_normalized = official_normalized[:-4]
-        if normalized == official_normalized:
-            return False
-    return True
+    return canonical != OFFICIAL_REPO_CANONICAL
+
+def _resolve_fork_main_source(
+    origin_url: Optional[str], branch: str
+) -> Optional[tuple[str, str]]:
+    """Shared source/ref policy for the fork-tracking-main case.
+
+    A personal fork/mirror checkout being updated against ``main`` must follow
+    the OFFICIAL repository, not its own ``origin`` — a fork's ``origin`` is
+    typically an SSH URL the running user can't fetch (``Permission denied
+    (publickey)``), and it may lag the official ``main`` regardless. For that
+    one case we fetch official ``main`` over anonymous HTTPS directly into
+    ``FETCH_HEAD`` (no remote mutation) and compare/apply against it.
+
+    Returns ``(fetch_remote, compare_ref)`` = ``(OFFICIAL_REPO_URL,
+    "FETCH_HEAD")`` for a fork on ``main``; ``None`` for every other case —
+    an explicit non-main branch on a fork (keep ``origin/<branch>``) or an
+    official-origin checkout (keep normal ``origin/<branch>``) — so callers
+    fall back to their existing behavior. Both the ``--check`` path and the
+    apply path call this, so they always resolve the same source/ref.
+    """
+    if branch != "main":
+        return None
+    if not _is_fork(origin_url):
+        return None
+    return (OFFICIAL_REPO_URL, "FETCH_HEAD")
+
+def _merge_base_exists(git_cmd: list[str], cwd: Path, rev_a: str, rev_b: str) -> bool:
+    """True when ``rev_a`` and ``rev_b`` share a merge-base.
+
+    A shallow cross-remote fetch (fork tracking official ``main`` into
+    ``FETCH_HEAD``) leaves the two tips with no common ancestor, so
+    ``git merge-base`` exits non-zero. We use this both to decide whether a
+    ``--deepen`` is still needed (skip it once the boundary is deep enough,
+    so repeated checks don't accumulate unbounded history) and to decide
+    whether a real ``rev-list`` count is possible.
+    """
+    return (
+        subprocess.run(
+            git_cmd + ["merge-base", rev_a, rev_b],
+            cwd=cwd,
+            capture_output=True,
+            text=True, encoding="utf-8", errors="replace",
+        ).returncode
+        == 0
+    )
 
 def _has_upstream_remote(git_cmd: list[str], cwd: Path) -> bool:
     """Check if an 'upstream' remote already exists."""
@@ -2481,7 +2573,37 @@ def _cmd_update_check(branch: str = "main", *, branch_explicit: bool = False):
     )
     depth_args = ["--depth", "1"] if is_shallow else []
 
-    if branch == "main":
+    # Fork tracking main: the authoritative source is the OFFICIAL repo over
+    # anonymous HTTPS, fetched directly into FETCH_HEAD — never the fork's own
+    # ``origin`` (whose SSH URL the user often can't fetch). The apply path
+    # resolves the exact same source/ref, so --check and the real update agree.
+    origin_url = _m()._get_origin_url(git_cmd, _m().PROJECT_ROOT)
+    fork_main_source = _resolve_fork_main_source(origin_url, branch)
+    if fork_main_source is not None:
+        fetch_remote, compare_branch = fork_main_source
+        print("→ Fetching from official repository...")
+        # Cross-remote shallow fetch with --depth 1 gives FETCH_HEAD no shared
+        # ancestry with HEAD, so merge-base fails and behind count is always 1.
+        # --deepen 500 brings enough history to find merge-base while staying
+        # bounded (the shallow boundary deepens, it is not removed). But
+        # --deepen is relative to the current boundary, so applying it on every
+        # check would accumulate 500 more layers each time. Only deepen while
+        # merge-base is still missing (checked against the prior FETCH_HEAD);
+        # once a previous deepen made the boundary deep enough, a plain fetch
+        # keeps it and the count stays real without further growth.
+        fork_depth_args = []
+        if is_shallow and not _merge_base_exists(
+            git_cmd, _m().PROJECT_ROOT, "HEAD", compare_branch
+        ):
+            fork_depth_args = ["--deepen", "500"]
+        fetch_result = subprocess.run(
+            git_cmd + ["fetch"] + fork_depth_args + [fetch_remote, branch],
+            cwd=_m().PROJECT_ROOT,
+            capture_output=True,
+            text=True, encoding="utf-8", errors="replace",
+        )
+        upstream_exists = False
+    elif branch == "main":
         # Probe locally (~6 ms) whether an 'upstream' remote exists at all
         # before spending a network fetch on it. Non-fork installs have no
         # 'upstream' remote, and the old flow burned a failed network attempt
@@ -2556,11 +2678,15 @@ def _cmd_update_check(branch: str = "main", *, branch_explicit: bool = False):
         print(f"✗ Branch '{branch}' not found on {compare_branch.split('/', 1)[0]}.")
         sys.exit(1)
 
-    if is_shallow:
+    if is_shallow and not _merge_base_exists(
+        git_cmd, _m().PROJECT_ROOT, "HEAD", compare_branch
+    ):
         # No history to count across the shallow boundary. Compare tip SHAs
         # (mirrors the banner's _check_via_local_git), then try to recover the
         # exact count via the GitHub compare API — the remote graph is complete
-        # even when the local one is truncated.
+        # even when the local one is truncated. The fork/main path deepens
+        # above to establish a merge-base; when that succeeds this block is
+        # skipped and the real rev-list count below runs.
         head_sha = subprocess.run(
             git_cmd + ["rev-parse", "HEAD"],
             cwd=_m().PROJECT_ROOT, capture_output=True, text=True, encoding="utf-8", errors="replace",
@@ -4535,7 +4661,7 @@ def _cmd_update_impl(args, gateway_mode: bool):
         branch = _m()._resolve_update_branch(args)
 
         # Self-heal abandoned git lock files (e.g. .git/shallow.lock left by a
-        # crashed fetch) before the fetch — otherwise the update fails with
+        # crashed fetch) before the fetch — otherwise the update flow fails with
         # "Unable to create .../shallow.lock: File exists" and never reaches
         # the network.
         from hermes_cli.gitlock import clear_stale_git_locks
@@ -4544,9 +4670,69 @@ def _cmd_update_impl(args, gateway_mode: bool):
         if cleared:
             print("  (removed stale git lock(s): %s)" % ", ".join(cleared))
 
-        print("→ Fetching updates...")
+        # Fork tracking main: fetch the OFFICIAL repo over anonymous HTTPS
+        # directly into FETCH_HEAD and compare/checkout/merge/reset against it,
+        # never the fork's own ``origin`` (SSH URL the user often can't fetch,
+        # and which may lag official main anyway). ``--check`` resolves the
+        # identical source/ref via the same helper. Every other case keeps the
+        # existing ``origin/<branch>`` behavior.
+        fork_main_source = _resolve_fork_main_source(origin_url, branch)
+        if fork_main_source is not None:
+            fetch_remote, update_ref = fork_main_source
+        else:
+            fetch_remote, update_ref = "origin", f"origin/{branch}"
+
+        # Name the source accurately in progress/error output: the fork/main
+        # path fetches the OFFICIAL repository over HTTPS, not ``origin``.
+        source_label = (
+            "the official repository" if fork_main_source is not None else "origin"
+        )
+
+        print(f"→ Fetching updates from {source_label}...")
+        # Fork tracking main: fetch the OFFICIAL repo over anonymous HTTPS
+        # directly into FETCH_HEAD and compare/checkout/merge/reset against it,
+        # never the fork's own ``origin`` (SSH URL the user often can't fetch,
+        # and which may lag official main anyway). ``--check`` resolves the
+        # identical source/ref via the same helper. Every other case keeps the
+        # existing ``origin/<branch>`` behavior.
+        fork_main_source = _resolve_fork_main_source(origin_url, branch)
+        if fork_main_source is not None:
+            fetch_remote, update_ref = fork_main_source
+        else:
+            fetch_remote, update_ref = "origin", f"origin/{branch}"
+
+        # Name the source accurately in progress/error output: the fork/main
+        # path fetches the OFFICIAL repository over HTTPS, not ``origin``.
+        source_label = (
+            "the official repository" if fork_main_source is not None else "origin"
+        )
+
+        print(f"→ Fetching updates from {source_label}...")
+        # The apply path counts commits with `rev-list HEAD..update_ref` below
+        # and then `merge --ff-only update_ref`. On a shallow install the
+        # fork/main cross-remote fetch into FETCH_HEAD shares no ancestry with
+        # HEAD, so the count is bogus and ff-only can't apply — the same problem
+        # the --check path fixes. Deepen the fork/main fetch to establish a
+        # merge-base, but only while it's still missing (checked against the
+        # prior FETCH_HEAD), so repeated updates don't accumulate history.
+        fork_fetch_depth_args = []
+        is_shallow = False
+        if fork_main_source is not None:
+            is_shallow = (
+                subprocess.run(
+                    git_cmd + ["rev-parse", "--is-shallow-repository"],
+                    cwd=_m().PROJECT_ROOT,
+                    capture_output=True,
+                    text=True, encoding="utf-8", errors="replace",
+                ).stdout.strip()
+                == "true"
+            )
+            if is_shallow and not _merge_base_exists(
+                git_cmd, _m().PROJECT_ROOT, "HEAD", update_ref
+            ):
+                fork_fetch_depth_args = ["--deepen", "500"]
         fetch_result = subprocess.run(
-            git_cmd + ["fetch", "origin", branch],
+            git_cmd + ["fetch"] + fork_fetch_depth_args + [fetch_remote, branch],
             cwd=_m().PROJECT_ROOT,
             capture_output=True,
             text=True, encoding="utf-8", errors="replace",
@@ -4563,7 +4749,7 @@ def _cmd_update_impl(args, gateway_mode: bool):
                     "✗ Authentication failed — check your git credentials or SSH key."
                 )
             else:
-                print("✗ Failed to fetch updates from origin.")
+                print(f"✗ Failed to fetch updates from {source_label}.")
                 if stderr:
                     print(f"  {stderr.splitlines()[0]}")
             sys.exit(1)
@@ -4600,11 +4786,12 @@ def _cmd_update_impl(args, gateway_mode: bool):
             )
             if checkout_result.returncode != 0:
                 # Local checkout doesn't have this branch yet. Try to set
-                # it up as a tracking branch of origin/<branch>. This is
+                # it up as a tracking branch of the resolved source ref
+                # (origin/<branch> normally, FETCH_HEAD for fork/main). This is
                 # the common case when the requested branch exists upstream
                 # but was never checked out locally.
                 track_result = subprocess.run(
-                    git_cmd + ["checkout", "-B", branch, f"origin/{branch}"],
+                    git_cmd + ["checkout", "-B", branch, update_ref],
                     cwd=_m().PROJECT_ROOT,
                     capture_output=True,
                     text=True, encoding="utf-8", errors="replace",
@@ -4636,17 +4823,48 @@ def _cmd_update_impl(args, gateway_mode: bool):
         # Check if there are updates. On shallow checkouts `rev-list --count`
         # walks the truncated graph and can report the entire remote ancestry
         # (e.g. "Found 9980 new commit(s)" on a depth-1 install — #53479).
-        # The zero/nonzero gate is still sound (HEAD == origin/<branch> counts
-        # 0), so keep it, but treat the shallow NUMBER as unknown and recover
-        # the real one via the GitHub compare API when possible.
-        result = subprocess.run(
-            git_cmd + ["rev-list", f"HEAD..origin/{branch}", "--count"],
-            cwd=_m().PROJECT_ROOT,
-            capture_output=True,
-            text=True, encoding="utf-8", errors="replace",
-            check=True,
+        # The zero/nonzero gate is still sound, so keep it, but treat the
+        # shallow NUMBER as unknown and recover the real one via the GitHub
+        # compare API when possible. On a shallow fork/main install, --deepen
+        # 500 above may still be insufficient (a fork more than 500 commits
+        # behind official main), leaving HEAD and FETCH_HEAD with no merge-base.
+        # `rev-list HEAD..FETCH_HEAD --count` would then walk the entire fetched
+        # (but unrelated) ancestry and report a bogus number. When merge-base is
+        # still missing, fall back to a presence-only SHA compare — the same
+        # fallback — so we never report a wrong count.
+        # commit_count=1 here just means "an update exists"; the ff-only merge
+        # below will fail on the missing merge-base and reset --hard to the
+        # official tip, which is the correct outcome for a far-behind fork.
+        # The GitHub compare API recovery below must resolve the same ref the
+        # fetch used (update_ref = FETCH_HEAD on fork/main), not origin/branch.
+        shallow_no_merge_base = (
+            fork_main_source is not None
+            and is_shallow
+            and not _merge_base_exists(git_cmd, _m().PROJECT_ROOT, "HEAD", update_ref)
         )
-        commit_count = int(result.stdout.strip())
+        if shallow_no_merge_base:
+            head_sha = subprocess.run(
+                git_cmd + ["rev-parse", "HEAD"],
+                cwd=_m().PROJECT_ROOT,
+                capture_output=True,
+                text=True, encoding="utf-8", errors="replace",
+            ).stdout.strip()
+            target_sha = subprocess.run(
+                git_cmd + ["rev-parse", update_ref],
+                cwd=_m().PROJECT_ROOT,
+                capture_output=True,
+                text=True, encoding="utf-8", errors="replace",
+            ).stdout.strip()
+            commit_count = 0 if (head_sha and target_sha and head_sha == target_sha) else 1
+        else:
+            result = subprocess.run(
+                git_cmd + ["rev-list", f"HEAD..{update_ref}", "--count"],
+                cwd=_m().PROJECT_ROOT,
+                capture_output=True,
+                text=True, encoding="utf-8", errors="replace",
+                check=True,
+            )
+            commit_count = int(result.stdout.strip())
 
         apply_is_shallow = (
             subprocess.run(
@@ -4665,8 +4883,14 @@ def _cmd_update_impl(args, gateway_mode: bool):
                 cwd=_m().PROJECT_ROOT, capture_output=True,
                 text=True, encoding="utf-8", errors="replace",
             ).stdout.strip()
+            # Resolve the same ref the fetch used: on the fork/main path the
+            # authoritative target is FETCH_HEAD (update_ref), never the stale
+            # fork tip — see _resolve_fork_main_source above.
+            target_rev = (
+                update_ref if fork_main_source is not None else f"origin/{branch}"
+            )
             target_sha = subprocess.run(
-                git_cmd + ["rev-parse", f"origin/{branch}"],
+                git_cmd + ["rev-parse", target_rev],
                 cwd=_m().PROJECT_ROOT, capture_output=True,
                 text=True, encoding="utf-8", errors="replace",
             ).stdout.strip()
@@ -4678,8 +4902,10 @@ def _cmd_update_impl(args, gateway_mode: bool):
         if commit_count == 0:
             _invalidate_update_cache()
 
-            # Even if origin is up to date, the fork may be behind upstream
-            if is_fork and branch == "main":
+            # Even if origin is up to date, the fork may be behind upstream.
+            # Skipped for fork/main, where we already compared against official
+            # main directly (FETCH_HEAD) and must not mutate remotes or push.
+            if is_fork and branch == "main" and fork_main_source is None:
                 _m()._sync_with_upstream_if_needed(git_cmd, _m().PROJECT_ROOT)
 
             # Restore stash and switch back to original branch if we moved
@@ -4817,11 +5043,12 @@ def _cmd_update_impl(args, gateway_mode: bool):
             # Merge the ref we already fetched above (→ Fetching updates...)
             # instead of `git pull`, which performs a SECOND network fetch of
             # the same branch (~0.5-1.5 s of redundant round-trip per update).
-            # `merge --ff-only origin/<branch>` is byte-identical in effect to
-            # `pull --ff-only origin <branch>` given the fresh tracking ref;
-            # the divergence fallback below is unchanged.
+            # `merge --ff-only <ref>` is byte-identical in effect to
+            # `pull --ff-only <remote> <branch>` given the fresh tracking ref;
+            # the divergence fallback below is unchanged. ``update_ref`` is
+            # ``origin/<branch>`` normally, or ``FETCH_HEAD`` for a fork on main.
             pull_result = subprocess.run(
-                git_cmd + ["merge", "--ff-only", f"origin/{branch}"],
+                git_cmd + ["merge", "--ff-only", update_ref],
                 cwd=_m().PROJECT_ROOT,
                 capture_output=True,
                 text=True, encoding="utf-8", errors="replace",
@@ -4834,18 +5061,24 @@ def _cmd_update_impl(args, gateway_mode: bool):
                     "  ⚠ Fast-forward not possible (history diverged), resetting to match remote..."
                 )
                 reset_result = subprocess.run(
-                    git_cmd + ["reset", "--hard", f"origin/{branch}"],
+                    git_cmd + ["reset", "--hard", update_ref],
                     cwd=_m().PROJECT_ROOT,
                     capture_output=True,
                     text=True, encoding="utf-8", errors="replace",
                 )
                 if reset_result.returncode != 0:
-                    print(f"✗ Failed to reset to origin/{branch}.")
+                    print(f"✗ Failed to reset to {update_ref}.")
                     if reset_result.stderr.strip():
                         print(f"  {reset_result.stderr.strip()}")
-                    print(
-                        f"  Try manually: git fetch origin && git reset --hard origin/{branch}"
-                    )
+                    if fork_main_source is not None:
+                        print(
+                            f"  Try manually: git fetch {fetch_remote} {branch} "
+                            "&& git reset --hard FETCH_HEAD"
+                        )
+                    else:
+                        print(
+                            f"  Try manually: git fetch origin && git reset --hard origin/{branch}"
+                        )
                     sys.exit(1)
 
             # Post-pull syntax guard: validate critical-path files actually
@@ -4955,8 +5188,11 @@ def _cmd_update_impl(args, gateway_mode: bool):
         _m()._record_bytecode_fingerprint()
         _m()._refresh_bootstrap_cache_scripts(branch)
 
-        # Fork upstream sync logic (only for main branch on forks)
-        if is_fork and branch == "main":
+        # Fork upstream sync logic (only for main branch on forks). Skipped on
+        # the fork/main FETCH_HEAD path: we already fast-forwarded/reset to
+        # official main directly, so there is nothing to pull from upstream and
+        # no remote to mutate/push.
+        if is_fork and branch == "main" and fork_main_source is None:
             _m()._sync_with_upstream_if_needed(git_cmd, _m().PROJECT_ROOT)
 
         # Reinstall Python dependencies. Prefer .[all], but if one optional extra

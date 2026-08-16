@@ -31,7 +31,15 @@ function resolveBehindCount({ countStr, currentSha, targetSha, isShallow, target
 // Shallow history can also contaminate the changelog range. Trust the fetched
 // remote tip itself, but do not walk its ancestry. Full clones retain the
 // detailed range used by the existing update overlay.
-function resolveCommitLogSelection({ branch, isShallow }) {
+function resolveCommitLogSelection({ branch, isShallow, logRange = null }) {
+  // logRange is the plan-derived range from update-remote.ts (buildUpdateCheckPlan):
+  // a fork tracking main compares against the fetched OFFICIAL tip (HEAD..FETCH_HEAD),
+  // not a lagging origin/<branch>. It only applies to full clones — shallow graphs
+  // still trust the fetched tip alone.
+  if (!isShallow && logRange) {
+    return { limit: 40, revision: logRange }
+  }
+
   const remote = `origin/${branch}`
 
   return isShallow ? { limit: 1, revision: remote } : { limit: 40, revision: `HEAD..${remote}` }
